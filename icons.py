@@ -71,6 +71,11 @@ SVG_ICONS: dict[str, str] = {
         '<path d="M7 18h4"/>'
         '<path d="M16.5 11.5l3 3-5.5 5.5H11v-3l5.5-5.5z"/>'
     ),
+    "redact": (
+        '<rect x="3" y="8" width="18" height="8" fill="currentColor"/>'
+        '<path d="M3 4h18"/>'
+        '<path d="M3 20h18"/>'
+    ),
     "whiteout": (
         '<path d="M7 20h14"/>'
         '<path d="M4.5 14.5l8-8a2.1 2.1 0 0 1 3 0l4 4a2.1 2.1 0 0 1 0 3l-6 6H7.5l-3-3a2.1 2.1 0 0 1 0-2z"/>'

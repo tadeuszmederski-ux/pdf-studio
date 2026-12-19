@@ -56,7 +56,7 @@ from updater import (
 )
 
 APP_NAME = "PDF Studio"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 APP_TITLE = f"{APP_NAME} {APP_VERSION}"
 
 LIGHT_QSS = """
@@ -651,6 +651,7 @@ class MainWindow(QMainWindow):
             ("comment", "comment", "Dodaj komentarz (notatkę) na stronie"),
             ("text", "text", "Dodaj nowe pole tekstowe z polskimi znakami"),
             ("whiteout", "whiteout", "Korektor (whiteout) — zakryj fragment na biało"),
+            ("redact", "redact", "Anonimizacja — TRWALE usuń zaznaczony obszar (czarny prostokąt)"),
             ("signature", "signature", "Wstaw podpis (rysowany, tekstowy lub z obrazu)"),
         ]
         for key, icon_key, tip in tools:
@@ -882,11 +883,27 @@ class MainWindow(QMainWindow):
             star = " *" if sess.engine.dirty else ""
             self.doc_tabs.setTabText(i, f"{name}{star}")
 
+    def _confirm_signed_overwrite(self, engine) -> bool:
+        if not engine.has_signature():
+            return True
+        res = QMessageBox.warning(
+            self,
+            "Podpis elektroniczny",
+            "Ten dokument ma podpis elektroniczny lub pole podpisu. Zapis może unieważnić podpis.\n\n"
+            "Aby zachować oryginał, wybierz „Nie”, a potem „Zapisz jako” z nową nazwą.\n\n"
+            "Czy mimo to nadpisać oryginał?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return res == QMessageBox.StandardButton.Yes
+
     def _save_pdf(self) -> None:
         if self.engine is None or not self.engine.is_open:
             return
         if not self.engine.file_path:
             self._save_pdf_as()
+            return
+        if not self._confirm_signed_overwrite(self.engine):
             return
         try:
             saved = self.engine.save()
@@ -904,6 +921,10 @@ class MainWindow(QMainWindow):
             return
         if not path.lower().endswith(".pdf"):
             path += ".pdf"
+        current = self.engine.file_path
+        if current and os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(current)):
+            if not self._confirm_signed_overwrite(self.engine):
+                return
         try:
             saved = self.engine.save(path)
             self._update_controls_state()
@@ -922,6 +943,8 @@ class MainWindow(QMainWindow):
             QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
         )
         if res == QMessageBox.StandardButton.Save:
+            if not self._confirm_signed_overwrite(sess.engine):
+                return False
             try:
                 sess.engine.save()
                 return True
@@ -989,6 +1012,7 @@ class MainWindow(QMainWindow):
         c.request_comment.connect(_bind_page(self._on_add_comment))
         c.request_text_box.connect(_bind_page(self._on_add_text_box))
         c.request_whiteout.connect(_bind_page(self._on_add_whiteout))
+        c.request_redact.connect(_bind_page(self._on_redact))
         c.request_place_signature.connect(_bind_page(self._on_place_signature))
         c.request_translate_selection.connect(_bind_page(self._translate_given_text))
         c.request_copy_selection.connect(_bind_page(self._copy_to_clipboard))
@@ -1219,6 +1243,8 @@ class MainWindow(QMainWindow):
             self.status_bar.showMessage("Tryb komentarza: kliknij miejsce na stronie, aby dodać notatkę.")
         elif tool == "text":
             self.status_bar.showMessage("Tryb tekstu: kliknij lub zaznacz obszar, aby wpisać tekst.")
+        elif tool == "redact":
+            self.status_bar.showMessage("Anonimizacja: zaznacz prostokąt, aby TRWALE usunąć jego zawartość.")
         elif tool == "whiteout":
             self.status_bar.showMessage("Tryb korektora: zaznacz prostokąt, aby zakryć fragment na biało.")
         else:
@@ -1353,6 +1379,27 @@ class MainWindow(QMainWindow):
         )
         self._after_page_modified()
         self.status_bar.showMessage("Zaktualizowano tekst w PDF z zachowaniem pozycji linii i ramek (Ctrl+Z aby cofnąć).", 3500)
+
+    def _on_redact(self, rect: tuple) -> None:
+        if not self.session or not self.engine:
+            return
+        res = QMessageBox.warning(
+            self,
+            "Anonimizacja",
+            "Usunąć trwale zawartość zaznaczonego obszaru?\n\n"
+            "Po zapisaniu nie da się jej odzyskać. Zapisz wynik przez „Zapisz jako”, "
+            "pod nową nazwą, żeby zachować oryginał.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if res != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.engine.redact_area(self.session.current_page, rect)
+        except Exception as exc:
+            QMessageBox.critical(self, "Anonimizacja", f"Nie udało się usunąć zawartości:\n{exc}")
+            return
+        self._after_page_modified()
 
     def _on_add_whiteout(self, rect: tuple) -> None:
         if not self.session or not self.engine:
@@ -1690,6 +1737,16 @@ class MainWindow(QMainWindow):
         self._run_translation(page_text)
 
     def _run_translation(self, text: str) -> None:
+        res = QMessageBox.warning(
+            self,
+            "Wysłanie tekstu przez internet",
+            f"Tekst ({len(text)} znaków) zostanie wysłany do Google, a w razie błędu do MyMemory.\n\n"
+            "Nie wysyłaj danych klientów ani innych informacji poufnych. Wysłać?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if res != QMessageBox.StandardButton.Yes:
+            return
         target_code = self.lang_combo.currentData()
         self.tr_output.setPlainText("Tłumaczenie w toku...")
         self.btn_tr_sel.setEnabled(False)

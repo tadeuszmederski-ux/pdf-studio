@@ -139,8 +139,21 @@ class PdfDocumentEngine:
 
         tmp_path = dest + ".tmp_pdfstudio"
         self.doc.save(tmp_path, garbage=3, deflate=True)
+        with open(tmp_path, "rb") as handle:
+            data = handle.read()
         self.doc.close()
-        os.replace(tmp_path, dest)
+        try:
+            os.replace(tmp_path, dest)
+        except OSError as exc:
+            # Plik zablokowany: przywracamy dokument z pamięci, żeby nie stracić zmian
+            self.doc = fitz.open(stream=data, filetype="pdf")
+            self.dirty = True
+            raise RuntimeError(
+                "Plik jest prawdopodobnie otwarty w innym programie albo zablokowany.\n"
+                "Zmiany nadal są w PDF Studio. Zamknij tamten program i zapisz ponownie "
+                "albo użyj „Zapisz jako”.\n\n"
+                f"Kopia zmian: {tmp_path}\n\n{exc}"
+            ) from exc
         self.doc = fitz.open(dest)
         self.file_path = dest
         self.dirty = False
@@ -559,6 +572,34 @@ class PdfDocumentEngine:
         annot.set_opacity(1.0)
         annot.set_info(title="PDF Studio Whiteout", content="Korektor")
         annot.update()
+
+    def has_signature(self) -> bool:
+        """Czy dokument ma pola podpisu elektronicznego."""
+        return self.doc is not None and self.doc.is_pdf and self.doc.get_sigflags() > 0
+
+    def redact_area(self, page_index: int, rect: Tuple[float, float, float, float]) -> None:
+        """Trwale usuwa tekst, obrazy, grafikę, adnotacje i pola formularza z zaznaczonego obszaru."""
+        if self.doc is None:
+            return
+        self.push_undo_state()
+        page = self.doc[page_index]
+        # Zaznaczenie jest we współrzędnych widoku; strona może być obrócona
+        area = fitz.Rect(*rect) * page.derotation_matrix
+        area.normalize()
+
+        for xref in [a.xref for a in page.annots() or [] if a.rect.intersects(area)]:
+            page.delete_annot(page.load_annot(xref))
+        for xref in [w.xref for w in page.widgets() or [] if w.rect.intersects(area)]:
+            for widget in page.widgets():
+                if widget.xref == xref:
+                    page.delete_widget(widget)
+                    break
+
+        page.add_redact_annot(area, fill=(0, 0, 0))
+        page.apply_redactions(
+            images=fitz.PDF_REDACT_IMAGE_PIXELS,
+            graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
+        )
 
     def insert_signature(
         self,

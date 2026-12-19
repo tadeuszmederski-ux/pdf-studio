@@ -30,6 +30,7 @@ class PdfPageCanvas(QWidget):
     request_comment = Signal(tuple, str)  # (x, y), domyślny tekst
     request_text_box = Signal(tuple)  # (x0, y0, x1, y1)
     request_whiteout = Signal(tuple)  # (x0, y0, x1, y1)
+    request_redact = Signal(tuple)  # (x0, y0, x1, y1)
     request_place_signature = Signal(tuple)  # (x0, y0, x1, y1)
     request_translate_selection = Signal(str)
     request_copy_selection = Signal(str)
@@ -286,6 +287,7 @@ class PdfPageCanvas(QWidget):
             "comment": Qt.CursorShape.PointingHandCursor,
             "text": Qt.CursorShape.CrossCursor,
             "whiteout": Qt.CursorShape.CrossCursor,
+            "redact": Qt.CursorShape.CrossCursor,
             "signature": Qt.CursorShape.CrossCursor,
         }
         self.setCursor(cursors.get(tool, Qt.CursorShape.ArrowCursor))
@@ -611,6 +613,10 @@ class PdfPageCanvas(QWidget):
             r = QRectF(self._drag_start_pt, pt).normalized()
             if r.width() >= 4 and r.height() >= 4:
                 self.request_whiteout.emit((r.left(), r.top(), r.right(), r.bottom()))
+        elif self.tool == "redact" and self._drag_start_pt is not None:
+            r = QRectF(self._drag_start_pt, pt).normalized()
+            if r.width() >= 4 and r.height() >= 4:
+                self.request_redact.emit((r.left(), r.top(), r.right(), r.bottom()))
         elif self.tool == "signature" and self._drag_start_pt is not None:
             r = QRectF(self._drag_start_pt, pt).normalized()
             if r.width() < 20 or r.height() < 10:
@@ -793,6 +799,10 @@ class PdfPageCanvas(QWidget):
                     x = wr.x() + (wr.width() - scaled.width()) / 2
                     y = wr.y() + (wr.height() - scaled.height()) / 2
                     painter.drawPixmap(int(x), int(y), scaled)
+                painter.drawRect(wr)
+            elif self.tool == "redact":
+                painter.fillRect(wr, QColor(0, 0, 0, 150))
+                painter.setPen(QPen(QColor("#ef4444"), 1.5, Qt.PenStyle.DashLine))
                 painter.drawRect(wr)
             elif self.tool == "whiteout":
                 painter.fillRect(wr, QColor(255, 255, 255, 220))
