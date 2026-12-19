@@ -56,7 +56,7 @@ from updater import (
 )
 
 APP_NAME = "PDF Studio"
-APP_VERSION = "1.0"
+APP_VERSION = "1.0.2"
 APP_TITLE = f"{APP_NAME} {APP_VERSION}"
 
 LIGHT_QSS = """

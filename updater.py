@@ -194,7 +194,8 @@ if "%ERRORLEVEL%"=="0" (
     timeout /t 1 /nobreak >NUL
     goto wait_loop
 )
-robocopy "{source_root}" "{app_dir}" /E /IS /IT /XF settings.ini recent_files.json /XD signatures >NUL
+timeout /t 1 /nobreak >NUL
+robocopy "{source_root}" "{app_dir}" /E /IS /IT /R:3 /W:1 /XF settings.ini recent_files.json /XD signatures >NUL
 start "" "{exe_path}"
 rmdir /S /Q "{src_file.parent}" 2>NUL
 exit
