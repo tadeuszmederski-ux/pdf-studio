@@ -719,6 +719,9 @@ class PdfDocumentEngine:
                     fontsize = float(item.author.split("|", 1)[1])
                 except ValueError:
                     pass
+            if old_r.height > 1.0 and abs(nr.height - old_r.height) > 1.5:
+                fontsize = max(6.0, min(144.0, fontsize * (nr.height / old_r.height)))
+                annot.set_info(title=f"PDF Studio Text|{fontsize:.1f}")
             self._render_text_box_ap(xref, nr.width, nr.height, item.content, fontsize, item.color)
             return True
 
@@ -746,7 +749,18 @@ class PdfDocumentEngine:
         if raw_type == "Ink":
             verts = annot.vertices
             if verts:
-                moved_strokes = [[(p[0] + dx, p[1] + dy) for p in stroke] for stroke in verts]
+                sx = (nr.width / old_r.width) if old_r.width > 1.0 else 1.0
+                sy = (nr.height / old_r.height) if old_r.height > 1.0 else 1.0
+                moved_strokes = [
+                    [
+                        (
+                            nr.x0 + (p[0] - old_r.x0) * sx,
+                            nr.y0 + (p[1] - old_r.y0) * sy,
+                        )
+                        for p in stroke
+                    ]
+                    for stroke in verts
+                ]
                 color = item.color
                 opacity = annot.opacity if annot.opacity >= 0 else 0.4
                 width = (annot.border or {}).get("width", 12.0)

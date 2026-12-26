@@ -5,8 +5,20 @@ from __future__ import annotations
 from typing import List, Optional, Tuple
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QKeyEvent, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
-from PySide6.QtWidgets import QHBoxLayout, QMenu, QPlainTextEdit, QPushButton, QSpinBox, QWidget
+from PySide6.QtGui import QColor, QFont, QIcon, QKeyEvent, QKeySequence, QMouseEvent, QPainter, QPen, QPixmap, QWheelEvent
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QMenu,
+    QPlainTextEdit,
+    QPushButton,
+    QSpinBox,
+    QToolButton,
+    QWidget,
+    QWidgetAction,
+)
+
+from icons import make_svg_icon
 
 EDIT_COLORS = [
     ("Żółty", (1.0, 0.92, 0.23)),
@@ -42,6 +54,8 @@ class PdfPageCanvas(QWidget):
     request_edit_annot_content = Signal(int)  # xref
     request_change_annot_color = Signal(int, tuple)  # xref, (r, g, b)
     request_delete_annot = Signal(int)  # xref
+    request_enter_edit_mode = Signal(int)  # xref
+    request_scale_annot = Signal(int)  # xref
     request_edit_pdf_text = Signal(tuple)  # (x, y) pojedyncze kliknięcie w blok tekstu PDF
     request_edit_pdf_text_rect = Signal(tuple)  # (x0, y0, x1, y1) przeciągnięcie po większym fragmencie tekstu
     inline_text_committed = Signal(tuple, str, float, tuple, bool, list)  # rect, new_text, fontsize, color, bold, origins
@@ -73,6 +87,8 @@ class PdfPageCanvas(QWidget):
         # Stan trybu Edycji
         self._selected_annot_xref: Optional[int] = None
         self._edit_action: Optional[str] = None  # "move" | "resize"
+        self._edit_handle: Optional[str] = None  # "tl" | "tr" | "bl" | "br"
+        self._edit_annot_type: str = ""
         self._edit_orig_rect: Optional[QRectF] = None
         self._edit_preview_rect: Optional[QRectF] = None
 
@@ -324,12 +340,29 @@ class PdfPageCanvas(QWidget):
         return None
 
     def _is_resizable_type(self, atype: str) -> bool:
-        return atype in ("Signature", "TextBox", "ScanHighlight", "Whiteout", "Square", "FreeText")
+        return atype in ("Signature", "TextBox", "ScanHighlight", "Whiteout", "Square", "FreeText", "Ink")
 
-    def _hit_resize_handle(self, pt: QPointF, rect: QRectF) -> bool:
+    def _hit_resize_handle(self, pt: QPointF, rect: QRectF) -> Optional[str]:
         handle_r = 9.0 / max(self._zoom, 0.2)
-        br = rect.bottomRight()
-        return abs(pt.x() - br.x()) <= handle_r and abs(pt.y() - br.y()) <= handle_r
+        corners = (
+            ("tl", rect.topLeft()),
+            ("tr", rect.topRight()),
+            ("bl", rect.bottomLeft()),
+            ("br", rect.bottomRight()),
+        )
+        for name, c in corners:
+            if abs(pt.x() - c.x()) <= handle_r and abs(pt.y() - c.y()) <= handle_r:
+                return name
+        return None
+
+    def _scale_rect_around_center(self, rect: QRectF, factor: float) -> Tuple[float, float, float, float]:
+        cx = rect.center().x()
+        cy = rect.center().y()
+        nw = max(20.0, rect.width() * factor)
+        nh = max(12.0, rect.height() * factor)
+        x0 = max(0.0, min(cx - nw / 2.0, max(0.0, self._page_width_pt - nw)))
+        y0 = max(0.0, min(cy - nh / 2.0, max(0.0, self._page_height_pt - nh)))
+        return (x0, y0, x0 + nw, y0 + nh)
 
     def get_selected_text(self) -> str:
         return self._selected_text
@@ -340,6 +373,68 @@ class PdfPageCanvas(QWidget):
             for i in self._selected_word_indices
             if 0 <= i < len(self._words)
         ]
+
+    def get_merged_selection_rects_pt(self) -> List[Tuple[float, float, float, float]]:
+        """Łączy zaznaczone słowa w ciągłe pasy dla każdej linii (bez przerw między słowami)."""
+        if not self._selected_word_indices:
+            return []
+        line_groups: List[Tuple[float, float, float, float]] = []
+        current_key: Optional[Tuple[int, int]] = None
+        cur_x0 = cur_y0 = cur_x1 = cur_y1 = 0.0
+
+        for idx in self._selected_word_indices:
+            if not (0 <= idx < len(self._words)):
+                continue
+            w = self._words[idx]
+            key = (w[5], w[6])
+            if current_key is None:
+                current_key = key
+                cur_x0, cur_y0, cur_x1, cur_y1 = w[0], w[1], w[2], w[3]
+            elif key == current_key:
+                cur_x0 = min(cur_x0, w[0])
+                cur_y0 = min(cur_y0, w[1])
+                cur_x1 = max(cur_x1, w[2])
+                cur_y1 = max(cur_y1, w[3])
+            else:
+                line_groups.append((cur_x0, cur_y0 - 0.5, cur_x1, cur_y1 + 0.5))
+                current_key = key
+                cur_x0, cur_y0, cur_x1, cur_y1 = w[0], w[1], w[2], w[3]
+
+        if current_key is not None:
+            line_groups.append((cur_x0, cur_y0 - 0.5, cur_x1, cur_y1 + 0.5))
+
+        # Scal sąsiednie segmenty leżące w tym samym wierszu (np. w tabelach lub rozbitych blokach)
+        merged: List[Tuple[float, float, float, float]] = []
+        for r in line_groups:
+            if (
+                merged
+                and abs(merged[-1][1] - r[1]) <= 3.0
+                and abs(merged[-1][3] - r[3]) <= 3.0
+                and 0.0 <= (r[0] - merged[-1][2]) <= 24.0
+            ):
+                p = merged[-1]
+                merged[-1] = (min(p[0], r[0]), min(p[1], r[1]), max(p[2], r[2]), max(p[3], r[3]))
+            else:
+                merged.append(r)
+        return merged
+
+    def _get_selection_union_rect_pt(self) -> Optional[Tuple[float, float, float, float]]:
+        rects = self.get_merged_selection_rects_pt()
+        if not rects:
+            return None
+        return (
+            min(r[0] for r in rects),
+            min(r[1] for r in rects),
+            max(r[2] for r in rects),
+            max(r[3] for r in rects),
+        )
+
+    def select_all_text(self) -> None:
+        if not self._words:
+            return
+        self._selected_word_indices = list(range(len(self._words)))
+        self._update_selection_text()
+        self.update()
 
     def _widget_to_pdf(self, pos: QPointF) -> QPointF:
         return QPointF(pos.x() / max(self._zoom, 0.01), pos.y() / max(self._zoom, 0.01))
@@ -409,6 +504,14 @@ class PdfPageCanvas(QWidget):
         self.selection_changed.emit(self._selected_text)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.matches(QKeySequence.StandardKey.Copy) and self._selected_text:
+            self.request_copy_selection.emit(self._selected_text)
+            event.accept()
+            return
+        if event.matches(QKeySequence.StandardKey.SelectAll) and self._words:
+            self.select_all_text()
+            event.accept()
+            return
         if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self.tool == "edit":
             if self._selected_annot_xref is not None:
                 xref = self._selected_annot_xref
@@ -416,6 +519,26 @@ class PdfPageCanvas(QWidget):
                 self.request_delete_annot.emit(xref)
                 event.accept()
                 return
+        if self.tool == "edit" and self._selected_annot_xref is not None:
+            step = 10.0 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 2.0
+            dx = dy = 0.0
+            if event.key() == Qt.Key.Key_Left:
+                dx = -step
+            elif event.key() == Qt.Key.Key_Right:
+                dx = step
+            elif event.key() == Qt.Key.Key_Up:
+                dy = -step
+            elif event.key() == Qt.Key.Key_Down:
+                dy = step
+            if dx != 0.0 or dy != 0.0:
+                cur = self._find_annot_meta(self._selected_annot_xref)
+                if cur is not None:
+                    r = cur[1].translated(dx, dy)
+                    self.request_move_resize_annot.emit(
+                        self._selected_annot_xref, (r.left(), r.top(), r.right(), r.bottom())
+                    )
+                    event.accept()
+                    return
         super().keyPressEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
@@ -437,6 +560,15 @@ class PdfPageCanvas(QWidget):
             return
         if self.tool in ("edit", "edit_text"):
             self.request_edit_pdf_text.emit((pt.x(), pt.y()))
+            return
+        if self.tool == "select" and self._words:
+            for idx, w in enumerate(self._words):
+                r = QRectF(w[0] - 2, w[1] - 2, (w[2] - w[0]) + 4, (w[3] - w[1]) + 4)
+                if r.contains(pt):
+                    self._selected_word_indices = [idx]
+                    self._update_selection_text()
+                    self.update()
+                    return
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if self._pixmap is None:
@@ -454,22 +586,28 @@ class PdfPageCanvas(QWidget):
         # Tryb Edycji obiektów: zaznacz, przesuń lub zmień rozmiar
         if self.tool == "edit":
             cur = self._find_annot_meta(self._selected_annot_xref)
-            if cur is not None and self._is_resizable_type(cur[2]) and self._hit_resize_handle(pt, cur[1]):
-                self._dragging = True
-                self._edit_action = "resize"
-                self._drag_start_pt = pt
-                self._edit_orig_rect = QRectF(cur[1])
-                self._edit_preview_rect = QRectF(cur[1])
-                self.update()
-                return
+            if cur is not None and self._is_resizable_type(cur[2]):
+                handle = self._hit_resize_handle(pt, cur[1])
+                if handle is not None:
+                    self._dragging = True
+                    self._edit_action = "resize"
+                    self._edit_handle = handle
+                    self._edit_annot_type = cur[2]
+                    self._drag_start_pt = pt
+                    self._edit_orig_rect = QRectF(cur[1])
+                    self._edit_preview_rect = QRectF(cur[1])
+                    self.update()
+                    return
 
             hit = self._hit_test_annot(pt)
             if hit is not None:
-                xref, rect, _ = hit
+                xref, rect, atype = hit
                 self._selected_annot_xref = xref
                 self.annotation_selected.emit(xref)
                 self._dragging = True
                 self._edit_action = "move"
+                self._edit_handle = None
+                self._edit_annot_type = atype
                 self._drag_start_pt = pt
                 self._edit_orig_rect = QRectF(rect)
                 self._edit_preview_rect = QRectF(rect)
@@ -515,9 +653,15 @@ class PdfPageCanvas(QWidget):
         # Kursor uchwytu w trybie Edycji bez kliknięcia
         if self.tool == "edit" and not self._dragging:
             cur = self._find_annot_meta(self._selected_annot_xref)
-            if cur is not None and self._is_resizable_type(cur[2]) and self._hit_resize_handle(pt, cur[1]):
-                self.setCursor(Qt.CursorShape.SizeFDiagCursor)
-            elif self._hit_test_annot(pt) is not None:
+            if cur is not None and self._is_resizable_type(cur[2]):
+                h = self._hit_resize_handle(pt, cur[1])
+                if h in ("tl", "br"):
+                    self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+                    return
+                if h in ("tr", "bl"):
+                    self.setCursor(Qt.CursorShape.SizeBDiagCursor)
+                    return
+            if self._hit_test_annot(pt) is not None:
                 self.setCursor(Qt.CursorShape.SizeAllCursor)
             else:
                 self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -533,11 +677,30 @@ class PdfPageCanvas(QWidget):
             if self._edit_action == "move":
                 self._edit_preview_rect = self._edit_orig_rect.translated(dx, dy)
             elif self._edit_action == "resize":
-                new_w = max(20.0, self._edit_orig_rect.width() + dx)
-                new_h = max(12.0, self._edit_orig_rect.height() + dy)
-                self._edit_preview_rect = QRectF(
-                    self._edit_orig_rect.x(), self._edit_orig_rect.y(), new_w, new_h
-                )
+                orig = self._edit_orig_rect
+                h = self._edit_handle or "br"
+                x0, y0, x1, y1 = orig.left(), orig.top(), orig.right(), orig.bottom()
+                if "l" in h:
+                    x0 = min(x1 - 20.0, orig.left() + dx)
+                if "r" in h:
+                    x1 = max(x0 + 20.0, orig.right() + dx)
+                if "t" in h:
+                    y0 = min(y1 - 12.0, orig.top() + dy)
+                if "b" in h:
+                    y1 = max(y0 + 12.0, orig.bottom() + dy)
+
+                shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                keep_aspect = (self._edit_annot_type == "Signature") != shift_held
+                if keep_aspect and orig.width() > 1.0 and orig.height() > 1.0:
+                    aspect = orig.width() / orig.height()
+                    nw = max(20.0, x1 - x0)
+                    nh = max(12.0, nw / aspect)
+                    if "t" in h:
+                        y0 = y1 - nh
+                    else:
+                        y1 = y0 + nh
+
+                self._edit_preview_rect = QRectF(x0, y0, x1 - x0, y1 - y0)
             self.update()
             return
 
@@ -590,7 +753,7 @@ class PdfPageCanvas(QWidget):
             return
 
         if self.tool == "highlight" and self._drag_start_pt is not None:
-            rects = self.get_selected_rects_pt()
+            rects = self.get_merged_selection_rects_pt()
             self._selected_word_indices.clear()
             self._selected_text = ""
             if rects:
@@ -627,32 +790,138 @@ class PdfPageCanvas(QWidget):
         self._drag_current_pt = None
         self.update()
 
-    def _show_context_menu(self, global_pos, pdf_pt: QPointF) -> None:
+    def _build_styled_context_menu(self) -> QMenu:
         menu = QMenu(self)
+        menu.setStyleSheet(
+            """
+            QMenu {
+                background-color: #262626;
+                color: #f4f4f5;
+                border: 1px solid #3f3f46;
+                border-radius: 8px;
+                padding: 6px 4px;
+                font-family: 'Segoe UI';
+                font-size: 9.5pt;
+            }
+            QMenu::item {
+                padding: 7px 16px 7px 10px;
+                border-radius: 5px;
+                margin: 1px 4px;
+                color: #f4f4f5;
+            }
+            QMenu::item:selected {
+                background-color: #3f3f46;
+                color: #ffffff;
+            }
+            QMenu::separator {
+                height: 1px;
+                background: #3f3f46;
+                margin: 5px 10px;
+            }
+            QMenu::icon {
+                padding-left: 6px;
+            }
+            """
+        )
+        return menu
 
-        # Menu kontekstowe dla klikniętego obiektu (podpis, marker, komentarz, tekst)
+    def _add_quick_toolbar(self, menu: QMenu, buttons: List[Tuple[str, str, object]]) -> None:
+        """Dodaje górny pasek szybkich ikon w menu podręcznym (styl jak w Adobe Acrobat)."""
+        bar = QWidget(menu)
+        bar.setStyleSheet("background: transparent;")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setSpacing(4)
+
+        for icon_name, tooltip, callback in buttons:
+            btn = QToolButton(bar)
+            btn.setIcon(make_svg_icon(icon_name, color="#e4e4e7", size=17))
+            btn.setToolTip(tooltip)
+            btn.setFixedSize(32, 30)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(
+                """
+                QToolButton {
+                    background: transparent;
+                    border: none;
+                    border-radius: 5px;
+                    padding: 4px;
+                }
+                QToolButton:hover {
+                    background-color: #3f3f46;
+                }
+                """
+            )
+
+            def _trigger(checked=False, cb=callback):
+                menu.close()
+                cb()
+
+            btn.clicked.connect(_trigger)
+            layout.addWidget(btn)
+
+        wa = QWidgetAction(menu)
+        wa.setDefaultWidget(bar)
+        menu.addAction(wa)
+
+        sep_frame = QFrame(menu)
+        sep_frame.setFrameShape(QFrame.Shape.HLine)
+        sep_frame.setFixedHeight(1)
+        sep_frame.setStyleSheet("background-color: #3f3f46; margin: 2px 8px;")
+        sep_wa = QWidgetAction(menu)
+        sep_wa.setDefaultWidget(sep_frame)
+        menu.addAction(sep_wa)
+
+    def _show_context_menu(self, global_pos, pdf_pt: QPointF) -> None:
+        menu = self._build_styled_context_menu()
+        ico = lambda name: make_svg_icon(name, color="#e4e4e7", size=16)
+
+        # Menu kontekstowe dla klikniętego obiektu (podpis, marker, komentarz, tekst, grafika)
         hit = self._hit_test_annot(pdf_pt)
         if hit is not None:
-            xref, _, atype = hit
+            xref, rect, atype = hit
             self._selected_annot_xref = xref
             self.annotation_selected.emit(xref)
             self.update()
 
+            act_move_resize = menu.addAction(ico("move_resize"), "Przesuń / Zmień rozmiar")
+
+            scale_actions = {}
+            act_custom_scale = None
+            if self._is_resizable_type(atype):
+                scale_menu = menu.addMenu(ico("scale"), "Skaluj rozmiar")
+                scale_menu.setStyleSheet(menu.styleSheet())
+                for pct in (50, 75, 90, 110, 125, 150, 200):
+                    scale_actions[scale_menu.addAction(f"{pct}%")] = pct / 100.0
+                scale_menu.addSeparator()
+                act_custom_scale = scale_menu.addAction("Własna skala (%)...")
+
             act_edit_txt = None
             if atype in ("Text", "TextBox", "Highlight", "FreeText"):
-                act_edit_txt = menu.addAction("Edytuj treść")
+                act_edit_txt = menu.addAction(ico("edit"), "Edytuj treść")
 
             color_actions = {}
             if atype != "Signature":
-                color_menu = menu.addMenu("Zmień kolor")
+                color_menu = menu.addMenu(ico("palette"), "Zmień kolor")
+                color_menu.setStyleSheet(menu.styleSheet())
                 for cname, rgb in EDIT_COLORS:
-                    color_actions[color_menu.addAction(cname)] = rgb
+                    pix = QPixmap(12, 12)
+                    pix.fill(QColor(int(rgb[0] * 255), int(rgb[1] * 255), int(rgb[2] * 255)))
+                    color_actions[color_menu.addAction(QIcon(pix), cname)] = rgb
 
-            act_del = menu.addAction("Usuń obiekt")
+            menu.addSeparator()
+            act_del = menu.addAction(ico("trash"), "Usuń obiekt")
             chosen = menu.exec(global_pos)
             if chosen is None:
                 return
-            if chosen == act_edit_txt:
+            if chosen == act_move_resize:
+                self.request_enter_edit_mode.emit(xref)
+            elif chosen in scale_actions:
+                new_r = self._scale_rect_around_center(rect, scale_actions[chosen])
+                self.request_move_resize_annot.emit(xref, new_r)
+            elif chosen == act_custom_scale and act_custom_scale is not None:
+                self.request_scale_annot.emit(xref)
+            elif chosen == act_edit_txt:
                 self.request_edit_annot_content.emit(xref)
             elif chosen in color_actions:
                 self.request_change_annot_color.emit(xref, color_actions[chosen])
@@ -662,29 +931,85 @@ class PdfPageCanvas(QWidget):
             return
 
         if self._selected_text:
-            act_copy = menu.addAction("Kopiuj zaznaczony tekst")
-            act_hl = menu.addAction("Zakreśl markerem")
-            act_tr = menu.addAction("Przetłumacz zaznaczenie")
-            act_cm = menu.addAction("Dodaj komentarz do zaznaczenia")
+            merged_rects = self.get_merged_selection_rects_pt()
+            union_rect = self._get_selection_union_rect_pt()
+
+            def _do_copy():
+                self.request_copy_selection.emit(self._selected_text)
+
+            def _do_highlight():
+                if merged_rects:
+                    self.request_highlight.emit(merged_rects)
+
+            def _do_comment():
+                self.request_comment.emit((pdf_pt.x(), pdf_pt.y()), f'"{self._selected_text[:80]}" — ')
+
+            def _do_translate():
+                self.request_translate_selection.emit(self._selected_text)
+
+            def _do_edit_text():
+                if union_rect:
+                    self.request_edit_pdf_text_rect.emit(union_rect)
+
+            def _do_redact():
+                if union_rect:
+                    self.request_redact.emit(union_rect)
+
+            def _do_whiteout():
+                if union_rect:
+                    self.request_whiteout.emit(union_rect)
+
+            self._add_quick_toolbar(
+                menu,
+                [
+                    ("comment", "Dodaj komentarz do zaznaczenia", _do_comment),
+                    ("highlight", "Zakreśl markerem", _do_highlight),
+                    ("edit_pdf_text", "Edytuj zaznaczony tekst w PDF", _do_edit_text),
+                    ("translate", "Przetłumacz zaznaczenie", _do_translate),
+                    ("redact", "Anonimizuj zaznaczenie", _do_redact),
+                    ("whiteout", "Zakryj korektorem (whiteout)", _do_whiteout),
+                ],
+            )
+
+            act_copy = menu.addAction(ico("copy"), "Kopiuj tekst\tCtrl+C")
+            act_edit_pdf = menu.addAction(ico("edit_pdf_text"), "Edytuj zaznaczony tekst")
+            act_hl = menu.addAction(ico("highlight"), "Zakreśl markerem")
+            act_cm = menu.addAction(ico("comment"), "Dodaj komentarz do zaznaczenia")
+            act_tr = menu.addAction(ico("translate"), "Przetłumacz zaznaczenie")
+            menu.addSeparator()
+            act_redact = menu.addAction(ico("redact"), "Anonimizuj zaznaczenie")
+            act_white = menu.addAction(ico("whiteout"), "Zakryj korektorem")
+
             chosen = menu.exec(global_pos)
             if chosen == act_copy:
-                self.request_copy_selection.emit(self._selected_text)
+                _do_copy()
+            elif chosen == act_edit_pdf:
+                _do_edit_text()
             elif chosen == act_hl:
-                rects = self.get_selected_rects_pt()
-                if rects:
-                    self.request_highlight.emit(rects)
-            elif chosen == act_tr:
-                self.request_translate_selection.emit(self._selected_text)
+                _do_highlight()
             elif chosen == act_cm:
-                self.request_comment.emit((pdf_pt.x(), pdf_pt.y()), f'"{self._selected_text[:80]}" — ')
+                _do_comment()
+            elif chosen == act_tr:
+                _do_translate()
+            elif chosen == act_redact:
+                _do_redact()
+            elif chosen == act_white:
+                _do_whiteout()
         else:
-            act_cm = menu.addAction("Dodaj komentarz tutaj")
-            act_txt = menu.addAction("Dodaj pole tekstowe tutaj")
+            act_cm = menu.addAction(ico("comment"), "Dodaj komentarz tutaj")
+            act_txt = menu.addAction(ico("text"), "Dodaj pole tekstowe tutaj")
+            act_edit_here = menu.addAction(ico("edit_pdf_text"), "Edytuj tekst w tym miejscu")
+            menu.addSeparator()
+            act_sel_all = menu.addAction(ico("select_all"), "Zaznacz cały tekst na stronie\tCtrl+A")
             chosen = menu.exec(global_pos)
             if chosen == act_cm:
                 self.request_comment.emit((pdf_pt.x(), pdf_pt.y()), "")
             elif chosen == act_txt:
                 self.request_text_box.emit((pdf_pt.x(), pdf_pt.y(), pdf_pt.x() + 220, pdf_pt.y() + 48))
+            elif chosen == act_edit_here:
+                self.request_edit_pdf_text.emit((pdf_pt.x(), pdf_pt.y()))
+            elif chosen == act_sel_all:
+                self.select_all_text()
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -734,20 +1059,24 @@ class PdfPageCanvas(QWidget):
                     painter.setPen(QPen(QColor("#2563eb"), 2.0, Qt.PenStyle.DashLine))
                     painter.drawRect(draw_rect)
                     if self._is_resizable_type(atype):
-                        br = draw_rect.bottomRight()
-                        handle = QRectF(br.x() - 5, br.y() - 5, 10, 10)
-                        painter.fillRect(handle, QColor("#2563eb"))
-                        painter.setPen(QPen(QColor("#ffffff"), 1))
-                        painter.drawRect(handle)
+                        for corner in (
+                            draw_rect.topLeft(),
+                            draw_rect.topRight(),
+                            draw_rect.bottomLeft(),
+                            draw_rect.bottomRight(),
+                        ):
+                            handle = QRectF(corner.x() - 4.5, corner.y() - 4.5, 9, 9)
+                            painter.fillRect(handle, QColor("#2563eb"))
+                            painter.setPen(QPen(QColor("#ffffff"), 1))
+                            painter.drawRect(handle)
                 else:
                     painter.setPen(QPen(QColor(100, 116, 139, 110), 1.0, Qt.PenStyle.DotLine))
                     painter.drawRect(wr)
 
-        # Podświetlenie zaznaczonych słów
-        sel_color = self.highlight_color if self.tool == "highlight" else QColor(59, 130, 246, 95)
-        for idx in self._selected_word_indices:
-            w = self._words[idx]
-            wr = self._pdf_rect_to_widget(QRectF(w[0], w[1], w[2] - w[0], w[3] - w[1]))
+        # Podświetlenie zaznaczonego tekstu ciągłym pasem dla każdej linii
+        sel_color = self.highlight_color if self.tool == "highlight" else QColor(56, 139, 253, 85)
+        for r_pt in self.get_merged_selection_rects_pt():
+            wr = self._pdf_rect_to_widget(QRectF(r_pt[0], r_pt[1], r_pt[2] - r_pt[0], r_pt[3] - r_pt[1]))
             painter.fillRect(wr, sel_color)
 
         # Podgląd markera prostokątnego (dla skanów bez warstwy tekstu)

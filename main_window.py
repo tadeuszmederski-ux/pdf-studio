@@ -56,13 +56,17 @@ from updater import (
 )
 
 APP_NAME = "PDF Studio"
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 APP_TITLE = f"{APP_NAME} {APP_VERSION}"
 
 LIGHT_QSS = """
 QMainWindow, QWidget { background-color: #f8fafc; color: #0f172a; font-family: 'Segoe UI'; font-size: 10pt; }
 QMenuBar { background-color: #ffffff; border-bottom: 1px solid #e2e8f0; }
 QMenuBar::item:selected { background-color: #e2e8f0; }
+QMenu { background-color: #ffffff; color: #0f172a; border: 1px solid #cbd5e1; border-radius: 6px; padding: 4px; }
+QMenu::item { padding: 6px 14px; border-radius: 4px; }
+QMenu::item:selected { background-color: #eff6ff; color: #1d4ed8; }
+QMenu::separator { height: 1px; background: #e2e8f0; margin: 4px 8px; }
 QToolBar { background-color: #ffffff; border-bottom: 1px solid #e2e8f0; spacing: 4px; padding: 4px; }
 QToolButton { padding: 5px 8px; border-radius: 5px; border: 1px solid transparent; }
 QToolButton:hover { background-color: #f1f5f9; border-color: #cbd5e1; }
@@ -89,8 +93,10 @@ DARK_QSS = """
 QMainWindow, QWidget { background-color: #0f172a; color: #e2e8f0; font-family: 'Segoe UI'; font-size: 10pt; }
 QMenuBar { background-color: #1e293b; border-bottom: 1px solid #334155; }
 QMenuBar::item:selected { background-color: #334155; }
-QMenu { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; }
-QMenu::item:selected { background-color: #334155; }
+QMenu { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 4px; }
+QMenu::item { padding: 6px 14px; border-radius: 4px; }
+QMenu::item:selected { background-color: #334155; color: #ffffff; }
+QMenu::separator { height: 1px; background: #334155; margin: 4px 8px; }
 QToolBar { background-color: #1e293b; border-bottom: 1px solid #334155; spacing: 4px; padding: 4px; }
 QToolButton { padding: 5px 8px; border-radius: 5px; border: 1px solid transparent; color: #e2e8f0; }
 QToolButton:hover { background-color: #334155; }
@@ -579,6 +585,8 @@ class MainWindow(QMainWindow):
         self.act_undo = m_edit.addAction("Cofnij", self._undo, QKeySequence.StandardKey.Undo)
         self.act_redo = m_edit.addAction("Ponów", self._redo, QKeySequence.StandardKey.Redo)
         m_edit.addSeparator()
+        self.act_copy = m_edit.addAction("Kopiuj zaznaczony tekst", self._copy_active_selection, QKeySequence.StandardKey.Copy)
+        m_edit.addSeparator()
         self.act_find = m_edit.addAction("🔍 Znajdź tekst...", self._open_search, QKeySequence.StandardKey.Find)
 
         # Strona
@@ -1023,6 +1031,8 @@ class MainWindow(QMainWindow):
         c.request_edit_annot_content.connect(_bind_page(self._on_edit_annot_content_by_xref))
         c.request_change_annot_color.connect(_bind_page(self._on_change_annot_color_by_xref))
         c.request_delete_annot.connect(_bind_page(self._on_delete_annot_by_xref))
+        c.request_enter_edit_mode.connect(_bind_page(self._on_enter_edit_mode_for_annot))
+        c.request_scale_annot.connect(_bind_page(self._on_scale_annot_by_xref))
         c.request_edit_pdf_text.connect(_bind_page(self._on_edit_existing_pdf_text))
         c.request_edit_pdf_text_rect.connect(_bind_page(self._on_edit_existing_pdf_text_rect))
         c.inline_text_committed.connect(_bind_page(self._on_inline_text_committed))
@@ -1279,7 +1289,7 @@ class MainWindow(QMainWindow):
             self.selection_banner.setVisible(False)
 
     def _highlight_current_selection(self) -> None:
-        rects = self.canvas.get_selected_rects_pt()
+        rects = self.canvas.get_merged_selection_rects_pt()
         if rects:
             self._on_add_highlight(rects)
             self.canvas.clear_selection()
@@ -1439,6 +1449,33 @@ class MainWindow(QMainWindow):
             return
         if self.engine.move_or_resize_annotation(self.session.current_page, xref, new_rect):
             self._after_page_modified()
+
+    def _on_enter_edit_mode_for_annot(self, xref: int) -> None:
+        if not self.session or not self.engine:
+            return
+        if "edit" in self.tool_actions:
+            self.tool_actions["edit"].setChecked(True)
+        self._select_tool("edit")
+        self.canvas.select_annotation(xref)
+        self.status_bar.showMessage("Tryb Edycji: przeciągnij obiekt aby przesunąć, narożniki aby skalować, strzałki aby precyzyjnie dopasować.", 4500)
+
+    def _on_scale_annot_by_xref(self, xref: int) -> None:
+        if not self.session or not self.engine:
+            return
+        item = self.engine.get_annotation_item(self.session.current_page, xref)
+        if not item:
+            return
+        pct, ok = QInputDialog.getDouble(self, "Skaluj obiekt", "Skala (%):", 100.0, 10.0, 500.0, 0)
+        if not ok or abs(pct - 100.0) < 0.1:
+            return
+        factor = pct / 100.0
+        x0, y0, x1, y1 = item.rect
+        cx = (x0 + x1) / 2.0
+        cy = (y0 + y1) / 2.0
+        nw = max(20.0, (x1 - x0) * factor)
+        nh = max(12.0, (y1 - y0) * factor)
+        new_rect = (cx - nw / 2.0, cy - nh / 2.0, cx + nw / 2.0, cy + nh / 2.0)
+        self._on_move_resize_annot(xref, new_rect)
 
     def _on_edit_annot_content_by_xref(self, xref: int) -> None:
         if not self.session or not self.engine:
@@ -1776,6 +1813,15 @@ class MainWindow(QMainWindow):
         self.engine.add_comment(self.session.current_page, (40.0, 40.0), f"[Tłumaczenie]\n{translated}")
         self._after_page_modified()
         self.right_tabs.setCurrentIndex(0)
+
+    def _copy_active_selection(self) -> None:
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QPlainTextEdit)):
+            fw.copy()
+            return
+        text = self.canvas.get_selected_text()
+        if text:
+            self._copy_to_clipboard(text)
 
     def _copy_to_clipboard(self, text: str) -> None:
         if text:

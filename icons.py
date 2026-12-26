@@ -96,6 +96,46 @@ SVG_ICONS: dict[str, str] = {
         '<path d="M12 3a14 14 0 0 1 0 18"/>'
         '<path d="M12 3a14 14 0 0 0 0 18"/>'
     ),
+    "copy": (
+        '<rect x="9" y="9" width="11" height="11" rx="2"/>'
+        '<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'
+    ),
+    "trash": (
+        '<path d="M3 6h18"/>'
+        '<path d="M8 6V4h8v2"/>'
+        '<path d="M6 6l1 14a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-14"/>'
+        '<path d="M10 11v6"/>'
+        '<path d="M14 11v6"/>'
+    ),
+    "palette": (
+        '<circle cx="12" cy="12" r="9"/>'
+        '<circle cx="9" cy="10" r="1.2" fill="currentColor"/>'
+        '<circle cx="14" cy="9" r="1.2" fill="currentColor"/>'
+        '<circle cx="15.5" cy="13.5" r="1.2" fill="currentColor"/>'
+    ),
+    "select_all": (
+        '<path d="M4 7V4h3"/>'
+        '<path d="M17 4h3v3"/>'
+        '<path d="M4 17v3h3"/>'
+        '<path d="M17 20h3v-3"/>'
+        '<path d="M8 9h8"/>'
+        '<path d="M8 12h8"/>'
+        '<path d="M8 15h5"/>'
+    ),
+    "move_resize": (
+        '<path d="M5 9l-3 3 3 3"/>'
+        '<path d="M9 5l3-3 3 3"/>'
+        '<path d="M15 19l-3 3-3-3"/>'
+        '<path d="M19 9l3 3-3 3"/>'
+        '<path d="M2 12h20"/>'
+        '<path d="M12 2v20"/>'
+    ),
+    "scale": (
+        '<path d="M15 3h6v6"/>'
+        '<path d="M9 21H3v-6"/>'
+        '<path d="M21 3l-7 7"/>'
+        '<path d="M3 21l7-7"/>'
+    ),
 }
 
 
